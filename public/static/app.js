@@ -294,8 +294,10 @@ function resetPageScroll(blurInput = false) {
 const PREFS = {
   // Подключаться к звонку с выключенным микрофоном. По умолчанию — нет.
   joinMicMuted: { key: 'pref:joinMicMuted', def: false },
-  // Шумоподавление микрофона (WebRTC noiseSuppression). По умолчанию — включено.
-  noiseSuppression: { key: 'pref:noiseSuppression', def: true },
+  // Шумоподавление микрофона (WebRTC noiseSuppression). По умолчанию — ВЫКЛЮЧЕНО: браузерное
+  // шумоподавление «съедает» тихую речь и делает голос глухим (особенно с гарнитурой). Ключ прежний,
+  // поэтому у тех, кто сам включал его в настройках звонка, сохранённое «вкл» остаётся.
+  noiseSuppression: { key: 'pref:noiseSuppression', def: false },
   // Имена на плитках звонка. Ключ общий с social/ui.js (applyPrefs).
   tileNames: { key: 'vl:tileNames', def: true }
 }
@@ -631,20 +633,35 @@ function makeDropdown(select, iconName = '') {
   return wrap
 }
 
+// Те же настройки обработки, с которыми микрофон уходит в звонок (см. audioCaptureDefaults)
+function micProcessingConstraints() {
+  return { echoCancellation: true, autoGainControl: true, noiseSuppression: getPref('noiseSuppression') }
+}
+
 // Живой индикатор уровня микрофона (точки). Возвращает функцию остановки.
-async function startLevelDots(dots, deviceId) {
+// liveTrack — уже идущий в звонок трек микрофона: тогда слушаем его, а не открываем микрофон
+// второй раз. Второй захват того же микрофона с другой обработкой может мешать основному
+// (у обоих своё автоусиление), а так индикатор показывает ровно то, что слышат собеседники.
+async function startLevelDots(dots, deviceId, liveTrack) {
   let stream = null
+  let ownStream = false
   let ctx = null
   let raf = 0
   const stop = () => {
     if (raf) cancelAnimationFrame(raf)
     raf = 0
     if (ctx) { try { ctx.close() } catch {} ctx = null }
-    if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null }
+    if (stream && ownStream) stream.getTracks().forEach((t) => t.stop())
+    stream = null
     Array.from(dots.children).forEach((d) => d.classList.remove('on'))
   }
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { deviceId: { exact: deviceId } } : true })
+    if (liveTrack && liveTrack.readyState === 'live') {
+      stream = new MediaStream([liveTrack])
+    } else {
+      ownStream = true
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...micProcessingConstraints(), ...(deviceId ? { deviceId: { exact: deviceId } } : {}) } })
+    }
     ctx = new (window.AudioContext || window.webkitAudioContext)()
     const analyser = ctx.createAnalyser()
     analyser.fftSize = 256
@@ -1670,9 +1687,11 @@ async function enterRoom(joinData, opts = {}) {
       ...(state.selectedCamId ? { deviceId: state.selectedCamId } : {})
     },
     audioCaptureDefaults: {
-      echoCancellation: true,
-      autoGainControl: true,
-      noiseSuppression: getPref('noiseSuppression'),
+      ...micProcessingConstraints(),
+      // Моно 48 кГц — родной режим Opus для голоса: браузер не пересэмплирует и не сводит
+      // стерео-вход гарнитуры сам (пожелание, не жёсткое требование — устройство может отказать)
+      channelCount: 1,
+      sampleRate: 48000,
       ...(state.selectedMicId ? { deviceId: state.selectedMicId } : {})
     },
     ...(state.selectedSpeakerId ? { audioOutput: { deviceId: state.selectedSpeakerId } } : {}),
@@ -1683,10 +1702,12 @@ async function enterRoom(joinData, opts = {}) {
     // чтобы при потерях пакетов он не рвался «как по рации»; камере — обычный приоритет:
     // когда отдачи не хватает, браузер урезает сначала видео, а не голос
     publishDefaults: {
-      // Голос как в Discord: Opus 64 кбит/с; без DTX — начало фраз не «съедается» на шуме
-      audioPreset: { maxBitrate: 64000, priority: 'high' },
+      // Opus 48 кбит/с с DTX (в паузах почти не шлёт) — как было до #138. 64 кбит/с без DTX вместе
+      // с RED давали постоянный поток ~150 кбит/с от каждого; на медленном или TCP-пути он копился
+      // в очереди, и задержка звука росла с каждой минутой звонка.
+      audioPreset: { maxBitrate: 48000, priority: 'high' },
       red: true,
-      dtx: false,
+      dtx: true,
       simulcast: true,
       videoEncoding: { maxBitrate: 3500000, maxFramerate: 30, priority: 'low' },
       videoSimulcastLayers: [LK.VideoPresets.h360, LK.VideoPresets.h720],
@@ -3606,6 +3627,7 @@ async function enterRoom(joinData, opts = {}) {
     const pub = room.localParticipant.getTrackPublication(LK.Track.Source.Microphone)
     if (pub && pub.track && typeof pub.track.restartTrack === 'function') {
       try { await pub.track.restartTrack({ ...room.options.audioCaptureDefaults }) } catch (e) { console.warn('noiseSuppression', e) }
+      if (inCallDevices) startInCallMeter() // старый трек остановлен — индикатор на новый
     }
     showToast(on ? 'Шумоподавление включено' : 'Шумоподавление выключено', 'success')
   }
@@ -3714,7 +3736,10 @@ async function enterRoom(joinData, opts = {}) {
   async function startInCallMeter() {
     stopInCallMeter()
     if (!inCallDevices) return
-    stopInCallLevel = await startLevelDots(inCallDevices.micDots, state.selectedMicId)
+    const micPub = room.localParticipant.getTrackPublication(LK.Track.Source.Microphone)
+    // Микрофон выключен (трек заглушён) — слушаем отдельный захват, чтобы можно было проверить уровень
+    const liveMic = micPub && micPub.track && !micPub.isMuted ? micPub.track.mediaStreamTrack : null
+    stopInCallLevel = await startLevelDots(inCallDevices.micDots, state.selectedMicId, liveMic)
   }
 
   async function refreshInCallDeviceLists() {
@@ -3768,7 +3793,8 @@ async function enterRoom(joinData, opts = {}) {
     inCallMicSelect = inCallDevices.micSelect
     inCallCamSelect = inCallDevices.camSelect
     inCallSpkSelect = inCallDevices.spkSelect
-    inCallMicSelect.addEventListener('change', () => { applyMicDevice(inCallMicSelect.value || null); startInCallMeter() })
+    // Индикатор слушает сам трек звонка — перезапускаем его, когда трек уже сменился
+    inCallMicSelect.addEventListener('change', async () => { await applyMicDevice(inCallMicSelect.value || null); startInCallMeter() })
     inCallCamSelect.addEventListener('change', () => applyCamDevice(inCallCamSelect.value || null))
     inCallSpkSelect.addEventListener('change', () => applySpeakerDevice(inCallSpkSelect.value || null))
     const micDD = makeDropdown(inCallMicSelect, 'mic')
