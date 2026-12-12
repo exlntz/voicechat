@@ -2153,3 +2153,16 @@ html[data-theme] .room-screen .stage.is-portrait:not(.is-tight) .tile:not(.is-lo
   .g-join__setcorner { right: 12px; bottom: 12px; }
   .g-join__who-n, html[data-theme] .g-join .g-join__who input.g-join__who-inp { font-size: 24px !important; width: min(320px, 100%); }
 }
+
+/* ─────────── Сцена звонка: ровные отступы и сетка (app.js relayout: PAD_X 48, PAD_Y 32, GAP 16) ─────────── */
+.room-screen .stage.g-grid, .room-screen .stage.g-grid.stage-solo { padding: 16px 24px; gap: 16px; }
+.room-screen .stage.g-grid:not(.is-portrait) > .tile.camera-tile, .room-screen .stage.g-grid.stage-solo:not(.is-portrait) > .tile.camera-tile, .room-screen .stage.g-grid.stage-solo:not(.is-portrait) > .solo-invite, .room-screen .stage.g-grid:not(.is-portrait) > .tile.screen-tile {
+  width: min(calc((100cqw - (var(--cols) - 1) * 16px) / var(--cols) - .5px), calc((100cqh - (var(--rows) - 1) * 16px) / var(--rows) * 16 / 9));
+}
+/* Уведомления в звонке на широком экране — сверху по центру, в пустом месте шапки звонка:
+   не наезжают ни на плитки, ни на панель кнопок */
+@media (min-width: 1100px) and (min-height: 481px) {
+  body:has(.room-screen) .toast-container { top: calc(var(--vl-titlebar, 0px) + 44px); bottom: auto; }
+}
+/* Кнопка «Рисовать» теперь в панели звонка; плавающую из старого .exe прячем */
+body:has(.ctrl-btn--draw) #zvonki-draw-btn { display: none !important; }

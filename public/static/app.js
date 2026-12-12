@@ -102,6 +102,7 @@ const G_ICONS = {
   chev: '<path stroke-width="2.4" d="M6 9l6 6 6-6"/>',
   check: '<path stroke-width="2.8" d="M5 12.5l4.5 4.5L19 7.5"/>',
   screen: '<rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/>',
+  pen: '<path d="M4 20h4L19 9a2.83 2.83 0 0 0-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
   sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle class="i-kr" cx="16" cy="7" r="2"/><circle class="i-kl" cx="10" cy="17" r="2"/>',
   hang: '<path d="M3 15.2v-2a2.2 2.2 0 0 1 1.2-2C6.6 10 9.2 9.4 12 9.4s5.4.6 7.8 1.8a2.2 2.2 0 0 1 1.2 2v2a1.2 1.2 0 0 1-1.5 1.2l-2.9-.8a1.2 1.2 0 0 1-.9-1.1l-.1-1.7c-1.1-.4-2.3-.6-3.6-.6s-2.5.2-3.6.6l-.1 1.7a1.2 1.2 0 0 1-.9 1.1l-2.9.8A1.2 1.2 0 0 1 3 15.2z"/>',
@@ -1522,9 +1523,18 @@ async function enterRoom(joinData, opts = {}) {
   // Трубка — Material Icons «call_end» (Apache 2.0); при наведении один раз качается.
   const leaveBtn = el('button', { type: 'button', class: 'leave-btn', title: 'Выйти из звонка', 'aria-label': 'Выйти из звонка' }, [gIcon('hang', 26, 'g-ico-rock')])
 
+  // .exe: «Рисовать поверх экрана» — обычной кнопкой в панели звонка, а не плавающей синей
+  // в углу (её прячет CSS, если старый .exe ещё добавляет её сам)
+  const canDraw = IS_ELECTRON && typeof window.electronAPI.toggleDrawing === 'function'
+  const drawBtn = canDraw
+    ? el('button', { type: 'button', class: 'ctrl-btn ctrl-btn--draw', title: 'Рисовать поверх экрана (Ctrl+Shift+D)', 'aria-label': 'Рисовать поверх экрана' }, [gIcon('pen', 22)])
+    : null
+  if (drawBtn) drawBtn.addEventListener('click', () => { try { window.electronAPI.toggleDrawing() } catch {} })
+
   controlsPill.appendChild(micBtn)
   controlsPill.appendChild(camBtn)
   if (canScreenShare) controlsPill.appendChild(screenBtn)
+  if (drawBtn) controlsPill.appendChild(drawBtn)
   controlsPill.appendChild(settingsBtn)
   controlsPill.appendChild(popInBtn)
   controlsPill.appendChild(el('span', { class: 'controls-sep', 'aria-hidden': 'true' }))
@@ -2179,16 +2189,23 @@ async function enterRoom(joinData, opts = {}) {
       // Горизонтальная сцена: число колонок, при котором плитки 16:9 получаются самыми крупными
       let cols = 1
       let tileW = 0
-      if (portrait) { cols = n <= 3 ? 1 : 2; tileW = (stage.clientWidth - 16) / cols }
+      // Отступы сцены (padding в redesign.css): 24px по бокам, 16px сверху и снизу; между плитками 16px
+      const PAD_X = 48, PAD_Y = 32, GAP = 16
+      if (portrait) { cols = n <= 3 ? 1 : 2; tileW = (stage.clientWidth - PAD_X) / cols }
       else {
-        const W = Math.max(1, stage.clientWidth - 16), H = Math.max(1, stageH - 16)
-        let best = 0
+        const W = Math.max(1, stage.clientWidth - PAD_X), H = Math.max(1, stageH - PAD_Y)
+        const opts = []
         for (let c = 1; c <= n; c++) {
           const r = Math.ceil(n / c)
-          const w = Math.min((W - (c - 1) * 12) / c, (H - (r - 1) * 12) / r * 16 / 9)
-          if (w > best + 0.5) { best = w; cols = c }
+          if (c > 1 && Math.ceil(n / (c - 1)) === r) continue // лишняя колонка, рядов столько же
+          opts.push({ c, r, w: Math.min((W - (c - 1) * GAP) / c, (H - (r - 1) * GAP) / r * 16 / 9) })
         }
-        tileW = best
+        // Самые крупные плитки, но при почти равном размере (до 12%) — меньше рядов: двое
+        // встают рядом, а не столбиком; трое — 2+1 или в ряд, а не три этажа узких полосок
+        const max = Math.max(...opts.map((o) => o.w))
+        const pick = opts.filter((o) => o.w >= max * 0.88).sort((a, b) => a.r - b.r || b.w - a.w)[0]
+        cols = pick.c
+        tileW = pick.w
       }
       // Узкие плитки: громкость сворачивается в кнопку, чтобы не закрывать имя
       stage.classList.toggle('is-tight', !isSolo && tileW > 0 && tileW < 300)
