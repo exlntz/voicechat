@@ -1676,11 +1676,9 @@ async function enterRoom(joinData, opts = {}) {
     // родная громкость <audio>/<video> ограничена диапазоном [0,1] и браузер бросает исключение
     // при попытке выставить больше 1 - из-за этого слайдер "залипал"/не реагировал на верхних значениях.
     // GainNode такого ограничения не имеет и позволяет усиливать сигнал выше 100% без ошибок.
-    // Звук собеседников играет обычными <audio>, как в Телемосте/Telegram/Discord. Через Web Audio
-    // (webAudioMix) Chrome хуже гасит эхо: эхоподавление «душит» голос и звук рвётся «как по рации»
-    // (сама LiveKit ссылается на этот баг Chromium). Усиление громче 100% включается точечно —
-    // только для того собеседника, кому его выкрутили (см. setPeerVolume).
-    webAudioMix: false,
+    // Как было до 14.11 (#133): переход на обычные <audio> вместе с правками битрейта/приоритетов
+    // испортил связь — звонок возвращён к этим, проверенным настройкам.
+    webAudioMix: true,
     // Камера: просим до 1080p/30 (если вебка умеет меньше — браузер отдаст её максимум)
     videoCaptureDefaults: {
       resolution: LK.VideoPresets.h1080.resolution,
@@ -1688,28 +1686,16 @@ async function enterRoom(joinData, opts = {}) {
     },
     audioCaptureDefaults: {
       ...micProcessingConstraints(),
-      // Моно 48 кГц — родной режим Opus для голоса: браузер не пересэмплирует и не сводит
-      // стерео-вход гарнитуры сам (пожелание, не жёсткое требование — устройство может отказать)
-      channelCount: 1,
-      sampleRate: 48000,
       ...(state.selectedMicId ? { deviceId: state.selectedMicId } : {})
     },
     ...(state.selectedSpeakerId ? { audioOutput: { deviceId: state.selectedSpeakerId } } : {}),
     // Главный слой камеры — до 3.5 Мбит/с (было ~1.7 у пресета 720p), запасные слои 360p и 720p
     // вместо 180p/360p: на плохой сети картинка проседает не до «мыла», а до 720p. Демонстрацию
     // это не трогает — у неё свои параметры (screenShareEncoding, media-quality.js)
-    // Звук важнее картинки: голосу — высший приоритет в канале и избыточное кодирование (RED),
-    // чтобы при потерях пакетов он не рвался «как по рации»; камере — обычный приоритет:
-    // когда отдачи не хватает, браузер урезает сначала видео, а не голос
+    // Звук — на стандартных настройках LiveKit (как до #133): без своих битрейта/RED/DTX/приоритетов
     publishDefaults: {
-      // Opus 48 кбит/с с DTX (в паузах почти не шлёт) — как было до #138. 64 кбит/с без DTX вместе
-      // с RED давали постоянный поток ~150 кбит/с от каждого; на медленном или TCP-пути он копился
-      // в очереди, и задержка звука росла с каждой минутой звонка.
-      audioPreset: { maxBitrate: 48000, priority: 'high' },
-      red: true,
-      dtx: true,
       simulcast: true,
-      videoEncoding: { maxBitrate: 3500000, maxFramerate: 30, priority: 'low' },
+      videoEncoding: { maxBitrate: 3500000, maxFramerate: 30, priority: 'high' },
       videoSimulcastLayers: [LK.VideoPresets.h360, LK.VideoPresets.h720],
       degradationPreference: 'balanced'
     }
@@ -2982,39 +2968,9 @@ async function enterRoom(joinData, opts = {}) {
   }
 
   // ---- Track handling ----
-  // ---- Громкость собеседника выше 100% ----
-  // <audio> умеет только 0…1, поэтому для усиления трек этого собеседника временно ведётся через
-  // общий AudioContext с GainNode; вернули ≤100% — снова обычный <audio> (лучшее эхоподавление).
-  const peerVol = new Map() // `${identity}:${source}` → громкость
-  let boostCtx = null
-  function getBoostCtx() {
-    if (!boostCtx) {
-      boostCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' })
-      if (state.selectedSpeakerId && typeof boostCtx.setSinkId === 'function') boostCtx.setSinkId(state.selectedSpeakerId).catch(() => {})
-    }
-    if (boostCtx.state !== 'running') boostCtx.resume().catch(() => {})
-    return boostCtx
-  }
-  function routeBoost(track, on) {
-    if (!track || typeof track.setAudioContext !== 'function') return
-    const has = !!track.audioContext
-    if (on && !has) {
-      track.setAudioContext(getBoostCtx())
-      track.attachedElements.forEach((e) => { e.volume = 0; e.muted = true })
-    } else if (!on && has) {
-      track.setAudioContext(undefined)
-      track.attachedElements.forEach((e) => { e.muted = false; e.volume = 1 })
-    }
-  }
+  // Громкость собеседника (в т.ч. выше 100% — весь звук и так идёт через Web Audio, webAudioMix)
   function setPeerVolume(p, v, source) {
-    peerVol.set(p.identity + ':' + source, v)
-    const pub = p.getTrackPublication(source)
-    try { routeBoost(pub && pub.track, v > 1) } catch (e) { console.warn('boost', e) }
     try { p.setVolume(v, source) } catch (e) { console.warn('setVolume', e) }
-  }
-  VL.setSpeakerForBoost = (id) => { if (boostCtx && typeof boostCtx.setSinkId === 'function') boostCtx.setSinkId(id || '').catch(() => {}) }
-  function prepBoost(track, participant, source) {
-    if ((peerVol.get(participant.identity + ':' + source) || 1) > 1 && typeof track.setAudioContext === 'function') track.setAudioContext(getBoostCtx())
   }
 
   room.on(LK.RoomEvent.TrackSubscribed, (track, publication, participant) => {
@@ -3025,7 +2981,6 @@ async function enterRoom(joinData, opts = {}) {
       t.placeholder.style.display = 'none'
       updateCamIndicator(participant.identity, false)
     } else if (track.source === LK.Track.Source.Microphone) {
-      prepBoost(track, participant, LK.Track.Source.Microphone)
       const audioEl = document.body.appendChild(el('audio', { autoplay: true, style: 'display:none' }))
       track.attach(audioEl)
       if (state.selectedSpeakerId && typeof audioEl.setSinkId === 'function') {
@@ -3044,7 +2999,6 @@ async function enterRoom(joinData, opts = {}) {
       forceHighRemoteScreenQuality(participant.identity)
       if (!alreadyExisted) showToast(`${name} начал демонстрацию экрана`)
     } else if (track.source === LK.Track.Source.ScreenShareAudio) {
-      prepBoost(track, participant, LK.Track.Source.ScreenShareAudio)
       const audioEl = document.body.appendChild(el('audio', { autoplay: true, style: 'display:none' }))
       track.attach(audioEl)
       if (state.selectedSpeakerId && typeof audioEl.setSinkId === 'function') {
@@ -3333,9 +3287,9 @@ async function enterRoom(joinData, opts = {}) {
         enc.maxFramerate = fps
         enc.maxBitrate = bitrateForFps(fps)
         enc.scaleResolutionDownBy = 1
-        // Демонстрации — средний приоритет: выше камеры, но ниже голоса
-        enc.priority = 'medium'
-        enc.networkPriority = 'medium'
+        // Демонстрации — высокий приоритет (как до #133)
+        enc.priority = 'high'
+        enc.networkPriority = 'high'
       })
       Promise.resolve(sender.setParameters(params)).catch(() => {})
     } catch {}
@@ -3428,8 +3382,8 @@ async function enterRoom(joinData, opts = {}) {
       }, {
         // ВАЖНО: для демонстрации LiveKit берёт параметры ТОЛЬКО из screenShareEncoding,
         // videoEncoding для неё игнорируется. В .exe оба поля потом перезаписывает site-boost.js.
-        screenShareEncoding: { maxBitrate: capBitrate, maxFramerate: fps, priority: 'medium' },
-        videoEncoding: { maxBitrate: capBitrate, maxFramerate: fps, priority: 'medium' },
+        screenShareEncoding: { maxBitrate: capBitrate, maxFramerate: fps, priority: 'high' },
+        videoEncoding: { maxBitrate: capBitrate, maxFramerate: fps, priority: 'high' },
         // Плавность важнее: при нехватке ресурсов энкодер снижает разрешение, а не FPS
         // (в .exe то же самое выставляет site-boost.js)
         degradationPreference: 'maintain-framerate',
@@ -3715,7 +3669,6 @@ async function enterRoom(joinData, opts = {}) {
 
   function applySpeakerDevice(deviceId, silent = false) {
     state.selectedSpeakerId = deviceId || null
-    try { VL.setSpeakerForBoost(deviceId) } catch {}
     try { if (deviceId) localStorage.setItem('speakerDeviceId', deviceId) } catch {}
     try { room.options.audioOutput = deviceId ? { deviceId } : undefined } catch {}
     if (!deviceId) return
