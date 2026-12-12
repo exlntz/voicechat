@@ -1,5 +1,5 @@
 // ===================== Электрон: главный процесс =====================
-const { app, BrowserWindow, ipcMain, desktopCapturer, session, screen, Menu, globalShortcut, clipboard, Tray, Notification, nativeImage, powerMonitor } = require('electron')
+const { app, BrowserWindow, ipcMain, desktopCapturer, session, screen, Menu, globalShortcut, clipboard, Tray, Notification, nativeImage, powerMonitor, shell } = require('electron')
 const path = require('path')
 const fs = require('fs')
 
@@ -37,8 +37,9 @@ app.commandLine.appendSwitch('enable-gpu-rasterization')
 app.commandLine.appendSwitch('enable-features', 'WebRtcH264WithOpenH264FFmpeg,VaapiVideoEncoder,VaapiVideoDecoder')
 
 // ---- Флаги ради стабильных 60 FPS демонстрации ----
-app.commandLine.appendSwitch('disable-frame-rate-limit')
-app.commandLine.appendSwitch('disable-gpu-vsync')
+// disable-frame-rate-limit и disable-gpu-vsync убраны: они не влияют на захват экрана (его отдаёт
+// Windows, а не наше окно), зато заставляли окно перерисовываться без ограничения кадров —
+// лишняя нагрузка на видеокарту и процессор всё время, пока приложение открыто, и разрывы картинки.
 app.commandLine.appendSwitch('enable-zero-copy')
 app.commandLine.appendSwitch('force_high_performance_gpu')
 // Без этих двух Chromium усыпляет таймеры и рендерер, когда окно перекрыто другой
@@ -64,15 +65,58 @@ let overlayActive = false      // true = окно ловит мышь и мож�
 let overlayDisplayId = null    // на каком мониторе рисуем (тот, который демонстрируем)
 let activeShortcuts = []       // горячие клавиши, которые реально удалось забрать у системы
 
+// ---- Размер и положение окна между запусками ----
+const DEFAULT_BOUNDS = { width: 1280, height: 820 }
+function savedBounds() {
+  const b = readSettings().window
+  if (!b || !(b.width >= 900 && b.height >= 600)) return { ...DEFAULT_BOUNDS, maximized: false }
+  // Монитор, на котором было окно, могли отключить — тогда открываем по центру основного
+  const visible = typeof b.x === 'number' && screen.getAllDisplays().some((d) => {
+    const a = d.workArea
+    return b.x + 120 > a.x && b.x + 120 < a.x + a.width && b.y + 20 > a.y && b.y + 20 < a.y + a.height
+  })
+  return visible ? b : { width: b.width, height: b.height, maximized: !!b.maximized }
+}
+let saveBoundsTimer = null
+function rememberBounds() {
+  if (!mainWindow || mainWindow.isDestroyed() || miniState) return
+  clearTimeout(saveBoundsTimer)
+  saveBoundsTimer = setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || miniState || mainWindow.isFullScreen()) return
+    const maximized = mainWindow.isMaximized()
+    const nb = mainWindow.getNormalBounds()
+    writeSettings({ window: { x: nb.x, y: nb.y, width: nb.width, height: nb.height, maximized } })
+  }, 600)
+}
+
+// Страница сайта и только она получает камеру/микрофон/буфер обмена без вопросов
+const SERVER_ORIGIN = (() => { try { return new URL(SERVER_URL).origin } catch (e) { return '' } })()
+function isOwnUrl(url) {
+  try { return new URL(url).origin === SERVER_ORIGIN } catch (e) { return false }
+}
+function openExternalSafe(url) {
+  try {
+    const u = new URL(url)
+    if (u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:') shell.openExternal(u.toString())
+  } catch (e) {}
+}
+
 function createMainWindow() {
+  const bounds = savedBounds()
   mainWindow = new BrowserWindow({
     // При автозапуске с Windows окно не показываем — приложение сидит в трее
-    show: !START_HIDDEN,
-    width: 1280,
-    height: 820,
+    show: false,
+    ...(typeof bounds.x === 'number' ? { x: bounds.x, y: bounds.y } : {}),
+    width: bounds.width,
+    height: bounds.height,
     minWidth: 900,
     minHeight: 600,
-    backgroundColor: '#0f1115',
+    // Цвет страницы сайта (тёмная тема) — без вспышки другого цвета при открытии
+    backgroundColor: '#000000',
+    // Без системной рамки: кнопки окна рисует Windows поверх шапки (как в Discord/VS Code),
+    // со снапом окон по наведению на «развернуть». Шапку и перетаскивание даёт preload.js.
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#000000', symbolColor: '#f2f0ec', height: 40 },
     autoHideMenuBar: true,
     // Иконка окна и панели задач — логотип «Живой голос» (тот же файл, что у .exe: build/icon.ico)
     icon: path.join(__dirname, 'icon.ico'),
@@ -80,23 +124,64 @@ function createMainWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // Preload пользуется только contextBridge/ipcRenderer — песочница ему не мешает
+      sandbox: true,
+      spellcheck: false,
       // Без этого Chromium режет частоту кадров и таймеры, когда окно свёрнуто или перекрыто.
       backgroundThrottling: false
     }
   })
-
   Menu.setApplicationMenu(null)
 
-  // Автоматически разрешаем доступ к камере/микрофону, fullscreen и буферу обмена.
-  // ВАЖНО ("баг: в приложении не копируется код комнаты"): без clipboard-sanitized-write
-  // navigator.clipboard.writeText() внутри .exe отклонялся молча, и клик по бейджу
-  // "Комната: xxx" ничего не делал, хотя на сайте всё работало.
-  mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(ALLOWED_PERMISSIONS.includes(permission))
+  // Окно показываем, когда страница уже нарисовалась — без белого/пустого кадра.
+  // maximize() на Windows сам показывает окно, поэтому только здесь и только без --hidden.
+  mainWindow.once('ready-to-show', () => {
+    if (START_HIDDEN) return
+    if (bounds.maximized) mainWindow.maximize()
+    mainWindow.show()
   })
-  mainWindow.webContents.session.setPermissionCheckHandler((webContents, permission) => {
-    return ALLOWED_PERMISSIONS.includes(permission)
+  ;['resize', 'move', 'maximize', 'unmaximize'].forEach((ev) => mainWindow.on(ev, rememberBounds))
+
+  // Автоматически разрешаем доступ к камере/микрофону, fullscreen и буферу обмена — но только
+  // самому сайту. ВАЖНО ("баг: в приложении не копируется код комнаты"): без
+  // clipboard-sanitized-write navigator.clipboard.writeText() внутри .exe отклонялся молча.
+  const allowed = (webContents, permission, origin) =>
+    ALLOWED_PERMISSIONS.includes(permission) && isOwnUrl(origin || (webContents && webContents.getURL()) || '')
+  mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    callback(allowed(webContents, permission, details && details.requestingUrl))
+  })
+  mainWindow.webContents.session.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    return allowed(webContents, permission, requestingOrigin)
+  })
+
+  // Чужие ссылки открываются в браузере, а не внутри приложения с доступом к камере
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isOwnUrl(url)) { openExternalSafe(url); return { action: 'deny' } }
+    // Свои страницы (файл, картинка из чата) — отдельным окном в том же стиле, без рамки
+    return {
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        backgroundColor: '#000000',
+        autoHideMenuBar: true,
+        titleBarStyle: 'hidden',
+        titleBarOverlay: { color: '#000000', symbolColor: '#f2f0ec', height: 40 },
+        icon: ICON_PATH
+      }
+    }
+  })
+  mainWindow.webContents.on('will-navigate', (e, url) => {
+    if (isOwnUrl(url)) return
+    e.preventDefault()
+    openExternalSafe(url)
+  })
+
+  // Сайт недоступен (нет интернета, сервер перезапускается) — не пустое окно, а повтор через 3 с
+  mainWindow.webContents.on('did-fail-load', (_e, code, _desc, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return // -3: загрузку отменили сами (переход), это не ошибка
+    if (!START_HIDDEN && !mainWindow.isVisible()) mainWindow.show()
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(isOwnUrl(url) ? url : SERVER_URL)
+    }, 3000)
   })
 
   mainWindow.loadURL(SERVER_URL)
@@ -648,12 +733,15 @@ function openPickerWindow() {
           maximizable: false,
           parent: mainWindow,
           modal: true,
-          backgroundColor: '#0f1115',
+          // Без системной рамки, в цветах сайта; закрыть — крестик в шапке, «Отмена» или Esc
+          frame: false,
+          backgroundColor: '#0c0c0c',
           autoHideMenuBar: true,
           webPreferences: {
             preload: path.join(__dirname, 'picker-preload.js'),
             contextIsolation: true,
-            nodeIntegration: false
+            nodeIntegration: false,
+            sandbox: true
           }
         })
 
@@ -756,6 +844,15 @@ function setMiniMode(on) {
 }
 
 ipcMain.handle('set-mini-mode', (_e, on) => setMiniMode(!!on))
+
+// Шапка окна в цвет темы сайта: preload.js присылает цвет страницы и цвет значков
+const HEX_COLOR = /^#[0-9a-f]{6}$/i
+ipcMain.on('titlebar-theme', (e, data) => {
+  const win = BrowserWindow.fromWebContents(e.sender)
+  if (!win || win.isDestroyed() || !data || !HEX_COLOR.test(data.color) || !HEX_COLOR.test(data.symbolColor)) return
+  try { win.setTitleBarOverlay({ color: data.color, symbolColor: data.symbolColor, height: 40 }) } catch (err) {}
+  try { win.setBackgroundColor(data.color) } catch (err) {}
+})
 
 ipcMain.handle('clipboard-write', (_e, text) => {
   try {

@@ -1,7 +1,7 @@
 {
   "name": "zvonki-desktop",
   "productName": "Voice Lobby",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Voice Lobby — десктопное приложение для видеозвонков",
   "main": "src/main.js",
   "author": "Zvonki",
@@ -27,16 +27,26 @@
       "package.json"
     ],
     "protocols": [
-      { "name": "Voice Lobby", "schemes": ["voicelobby"] }
+      {
+        "name": "Voice Lobby",
+        "schemes": [
+          "voicelobby"
+        ]
+      }
     ],
     "win": {
       "icon": "build/icon.ico",
       "target": [
-        { "target": "portable", "arch": ["x64"] }
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
     },
     "portable": {
-      "artifactName": "Zvonki-Setup.exe"
+      "artifactName": "Voice Lobby.exe"
     }
   }
 }

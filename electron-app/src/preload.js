@@ -45,3 +45,67 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // «Отошёл»: главный процесс следит за простоем всей системы
   onIdleChange: (cb) => ipcRenderer.on('idle-change', (_e, idle) => cb(!!idle))
 })
+
+// ===================== Своя шапка окна (окно без системной рамки) =====================
+// Системные кнопки «свернуть / развернуть / закрыть» рисует Windows поверх правого верхнего угла
+// (titleBarOverlay в main.js), а здесь — полоса для перетаскивания с логотипом слева. Страница
+// сдвигается вниз на высоту полосы, поэтому ничего из сайта под шапку не уезжает. Цвет шапки
+// и значков подстраивается под тему сайта (тёмная/светлая).
+const TITLEBAR_H = 40
+
+function injectTitlebar() {
+  const doc = document.documentElement
+  if (!doc || document.getElementById('vl-titlebar')) return
+  doc.classList.add('vl-frameless')
+  const style = document.createElement('style')
+  style.id = 'vl-titlebar-style'
+  style.textContent = `
+    html.vl-frameless { --vl-titlebar: ${TITLEBAR_H}px; }
+    html.vl-frameless body { box-sizing: border-box; padding-top: var(--vl-titlebar) !important; }
+    #vl-titlebar {
+      position: fixed; top: 0; left: 0; right: 0; height: var(--vl-titlebar); z-index: 2147483000;
+      display: flex; align-items: center; gap: 9px; padding: 0 150px 0 16px; box-sizing: border-box;
+      -webkit-app-region: drag; user-select: none;
+      font: 600 13px/1 "Geist", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      letter-spacing: -0.01em; color: var(--vl-tb-fg, #b5afa6); background: transparent;
+    }
+    #vl-titlebar svg { width: 18px; height: 18px; flex: none; }
+    /* Слои поверх страницы начинаются под шапкой: кнопки окна не закрывают их верхний край,
+       а шапкой по-прежнему можно двигать окно */
+    html.vl-frameless :is(.g-overlay, .g-pf-overlay, .settings-overlay, .panel-overlay, .vl-modal-overlay,
+      .vl-incoming-wrap, .vl-lightbox, .tile.in-app-fullscreen) { top: var(--vl-titlebar) !important; }
+    html.vl-frameless .tile.in-app-fullscreen { height: calc(var(--app-vh, 100dvh) - var(--vl-titlebar)) !important; }
+  `
+  ;(document.head || doc).appendChild(style)
+  const bar = document.createElement('div')
+  bar.id = 'vl-titlebar'
+  bar.setAttribute('aria-hidden', 'true')
+  bar.innerHTML = '<svg viewBox="0 0 84 84"><path d="M20 12h44a14 14 0 0 1 14 14v22a14 14 0 0 1-14 14H36l-14 12V62h-2A14 14 0 0 1 6 48V26a14 14 0 0 1 14-14z" fill="currentColor" opacity=".45"/><circle cx="27" cy="37" r="4" fill="currentColor"/><circle cx="37" cy="37" r="4" fill="currentColor"/><circle cx="47" cy="37" r="4" fill="currentColor"/><circle cx="57" cy="37" r="4" fill="currentColor"/></svg><span>Voice Lobby</span>'
+  doc.appendChild(bar)
+  syncTitlebarTheme()
+  // Тема меняется атрибутом/классом на <html> и <body> — следим и перекрашиваем шапку
+  const mo = new MutationObserver(syncTitlebarTheme)
+  mo.observe(doc, { attributes: true, attributeFilter: ['data-theme', 'class', 'style'] })
+  if (document.body) mo.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] })
+}
+
+let lastTheme = ''
+function syncTitlebarTheme() {
+  // Цвет страницы под шапкой = фон body; из него решаем, светлые или тёмные значки
+  let bg = ''
+  try { bg = getComputedStyle(document.body || document.documentElement).backgroundColor } catch (e) {}
+  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/.exec(bg || '')
+  if (!m || (m[4] !== undefined && Number(m[4]) === 0)) return
+  const [r, g, b] = [m[1], m[2], m[3]].map(Number)
+  const light = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140
+  const hex = '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')
+  const fg = light ? '#3a3a3c' : '#f2f0ec'
+  const key = hex + fg
+  if (key === lastTheme) return
+  lastTheme = key
+  document.documentElement.style.setProperty('--vl-tb-fg', light ? '#6b6b70' : '#b5afa6')
+  ipcRenderer.send('titlebar-theme', { color: hex, symbolColor: fg })
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', injectTitlebar, { once: true })
+else injectTitlebar()
