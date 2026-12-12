@@ -3466,7 +3466,12 @@ async function enterRoom(joinData, opts = {}) {
       fetch(`/api/rooms/${state.roomCode}/screen-shares/reconcile`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identity: room.localParticipant.identity, keepTrackSid: pub.trackSid })
+        // Обе дорожки новой демки — видео и звук, иначе сервер глушил звук как «старый»
+        body: JSON.stringify({
+          identity: room.localParticipant.identity,
+          keepTrackSid: pub.trackSid,
+          keepTrackSids: [pub.trackSid, room.localParticipant.getTrackPublication(LK.Track.Source.ScreenShareAudio)?.trackSid].filter(Boolean)
+        })
       }).catch(() => {})
 
       // Если пользователь остановил демку через системный UI браузера/ОС

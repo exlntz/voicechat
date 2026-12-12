@@ -555,7 +555,10 @@ app.post('/api/rooms/:code/screen-shares/reconcile', async (c) => {
   const code = c.req.param('code')
   const body = await c.req.json().catch(() => ({}))
   const identity = (body.identity || '').trim()
-  const keepTrackSid = (body.keepTrackSid || '').trim()
+  // Оставляем все дорожки текущей демонстрации: и видео, и её звук (keepTrackSids).
+  // Раньше приходил только sid видео, и звук только что начатой демки тут же глушился.
+  const keep = new Set([body.keepTrackSid, ...(Array.isArray(body.keepTrackSids) ? body.keepTrackSids : [])]
+    .map((s) => String(s || '').trim()).filter(Boolean))
   if (!identity) return c.json({ error: 'bad_request' }, 400)
   try {
     const participants = await svc.listParticipants(code)
@@ -563,8 +566,10 @@ app.post('/api/rooms/:code/screen-shares/reconcile', async (c) => {
     if (!me) return c.json({ success: true, cleaned: 0 })
     let cleaned = 0
     for (const t of me.tracks) {
-      const isScreen = t.source === 3 || t.source === 4 // SCREEN_SHARE=3, SCREEN_SHARE_AUDIO=4
-      if (isScreen && t.sid !== keepTrackSid && !t.muted) {
+      // SCREEN_SHARE=3, SCREEN_SHARE_AUDIO=4. Звук демки трогаем, только если клиент прислал
+      // полный список (старый клиент шлёт лишь sid видео — тогда звук не глушим вовсе)
+      const isScreen = t.source === 3 || (t.source === 4 && Array.isArray(body.keepTrackSids))
+      if (isScreen && !keep.has(t.sid) && !t.muted) {
         try { await svc.mutePublishedTrack(code, identity, t.sid, true); cleaned++ } catch {}
       }
     }
