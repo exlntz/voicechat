@@ -174,6 +174,8 @@ function showToast(message, type = 'info') {
     container = el('div', { class: 'toast-container' })
     document.body.appendChild(container)
   }
+  // Такое же уведомление уже на экране — второе не добавляем
+  for (const t of container.querySelectorAll('.toast:not(.is-leaving) .toast__text')) if (t.textContent === String(message)) return
   const closeBtn = el('button', { class: 'toast__close', type: 'button', 'aria-label': 'Закрыть уведомление' }, [el('i', { class: 'fas fa-xmark' })])
   const toast = el('div', { class: `toast ${type}`, role: type === 'error' || type === 'warning' ? 'alert' : 'status' }, [
     el('i', { class: `${TOAST_ICONS[type]} toast__icon`, 'aria-hidden': 'true' }),
@@ -3054,13 +3056,26 @@ async function enterRoom(joinData, opts = {}) {
     }
   })
 
+  // Уведомления «присоединился / покинул» — только о тех, кто реально пришёл или ушёл уже
+  // при нас. При входе (и после переподключения) LiveKit заново объявляет всех, кто уже был
+  // в комнате, — раньше это сыпало пачкой старых «присоединился». Известных участников
+  // помним, а первые секунды после (пере)подключения молчим.
+  const knownPeers = new Set()
+  let peerToastsMutedUntil = Date.now() + 1e9 // до конца room.connect
+  const mutePeerToasts = (ms) => { peerToastsMutedUntil = Date.now() + ms }
+  const peerToastsMuted = () => Date.now() < peerToastsMutedUntil || room.state !== LK.ConnectionState.Connected
+  const rememberPeers = () => { room.remoteParticipants.forEach((p) => knownPeers.add(p.identity)) }
+
   room.on(LK.RoomEvent.ParticipantConnected, (participant) => {
-    showToast(`${participant.name || participant.identity} присоединился`)
+    const isNew = !knownPeers.has(participant.identity)
+    knownPeers.add(participant.identity)
+    if (isNew && !peerToastsMuted()) showToast(`${participant.name || participant.identity} присоединился`)
     ensureCameraTile(participant.identity, participant.name || participant.identity, false, isParticipantHost(participant))
   })
 
   room.on(LK.RoomEvent.ParticipantDisconnected, (participant) => {
-    showToast(`${participant.name || participant.identity} покинул звонок`)
+    const wasKnown = knownPeers.delete(participant.identity)
+    if (wasKnown && !peerToastsMuted()) showToast(`${participant.name || participant.identity} покинул звонок`)
     removeCameraTile(participant.identity)
     // Clean up any of their screen shares
     for (const [sid, info] of Array.from(state.screenShares.entries())) {
@@ -3113,18 +3128,19 @@ async function enterRoom(joinData, opts = {}) {
     cleanupAndGoLobby()
   })
 
-  room.on(LK.RoomEvent.Reconnecting, () => setStatus('Переподключение...', 'connecting'))
+  room.on(LK.RoomEvent.Reconnecting, () => { mutePeerToasts(1e9); setStatus('Переподключение...', 'connecting') })
   // ВАЖНО ("баг: демки копятся, некорректно завершаются"): после успешного восстановления
   // соединения (частое явление на этом проекте - см. логи LiveKit с "channel congestion" при
   // нестабильной сети) часть событий TrackSubscribed/TrackUnsubscribed, произошедших ВО ВРЕМЯ
   // разрыва, может не долететь до этого клиента. reconcileScreenTiles() сверяет тайлы демонстрации
   // с фактическим состоянием room сразу после Reconnected, убирая тайлы-призраки и добавляя
   // пропущенные - это защитная сетка сверх точечных фиксов в TrackSubscribed/ParticipantDisconnected.
-  room.on(LK.RoomEvent.Reconnected, () => { setStatus('Подключено', ''); reconcileScreenTiles() })
+  room.on(LK.RoomEvent.Reconnected, () => { rememberPeers(); mutePeerToasts(3000); setStatus('Подключено', ''); reconcileScreenTiles() })
 
   // ---- Connect ----
   try {
     await room.connect(url, token)
+    rememberPeers(); mutePeerToasts(3000)
     setStatus('Подключено', '')
     setCallActive(true)
     startPingLoop()
